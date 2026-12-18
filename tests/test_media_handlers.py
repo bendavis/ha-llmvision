@@ -546,6 +546,9 @@ class TestMediaProcessor:
             async def wait(self):
                 return self.returncode
 
+            async def communicate(self):
+                return b"", None
+
         processor._similarity_score = Mock(side_effect=[0.9, 0.1])
         processor.resize_image = AsyncMock(
             side_effect=lambda target_width, image_data=None, **kwargs: encoded_by_frame[
@@ -598,6 +601,9 @@ class TestMediaProcessor:
 
             async def wait(self):
                 return self.returncode
+
+            async def communicate(self):
+                return b"", None
 
         class FakeTempFile:
             name = temp_video
@@ -726,6 +732,9 @@ class TestMediaProcessor:
             async def wait(self):
                 return self.returncode
 
+            async def communicate(self):
+                return b"", None
+
         with patch(
             "custom_components.llmvision.media_handlers.asyncio.create_subprocess_exec",
             AsyncMock(return_value=FakeProcess()),
@@ -752,6 +761,9 @@ class TestMediaProcessor:
 
             async def wait(self):
                 return self.returncode
+
+            async def communicate(self):
+                return b"", None
 
         with patch(
             "custom_components.llmvision.media_handlers.asyncio.create_subprocess_exec",
@@ -823,3 +835,40 @@ class TestMediaProcessor:
 
         assert result is processor.client
         processor.add_images.assert_awaited_once()
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="needs ffmpeg")
+async def test_add_video_stopping_early_does_not_stall(tmp_path):
+    """More key frames than max_frames, with output well past the pipe buffer.
+
+    Process.wait() only returns once stdout hits EOF, so leaving the pipe unread
+    after the frame limit used to stall add_video (10 s, or forever on Python 3.14).
+    """
+    import asyncio
+    import subprocess
+
+    clip = tmp_path / "busy.mp4"
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-v", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc2=size=1280x960:rate=10:duration=6",
+         "-c:v", "libx264", "-g", "2", "-pix_fmt", "yuv420p", str(clip)],
+        check=True,
+    )
+    hass = Mock()
+
+    async def run(_executor, func, *args):
+        return func(*args)
+
+    hass.loop = Mock()
+    hass.loop.run_in_executor = run
+    hass.async_add_executor_job = lambda func, *args: run(None, func, *args)
+    client = Mock()
+    with patch("custom_components.llmvision.media_handlers.async_get_clientsession"):
+        processor = MediaProcessor(hass, client)
+    await asyncio.wait_for(
+        processor.add_video(
+            video_path=str(clip), base_url="http://ha", max_frames=3, target_width=320
+        ),
+        timeout=8,
+    )
+    assert client.add_frame.call_count >= 1

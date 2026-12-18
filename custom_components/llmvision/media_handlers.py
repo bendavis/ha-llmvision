@@ -748,6 +748,7 @@ class MediaProcessor:
             jpeg_buffer = b""
             first_frame = None
             stopped_early = False
+            reached_eof = False
 
             def find_jpeg_frames(data):
                 out = []
@@ -778,6 +779,7 @@ class MediaProcessor:
                     )
                     if not chunk:
                         _LOGGER.debug("ffmpeg stdout closed or returned no data")
+                        reached_eof = True
                         break
 
                     jpeg_buffer += chunk
@@ -823,23 +825,21 @@ class MediaProcessor:
                     "FFmpeg produced no frames within %s s; terminating", ffmpeg_timeout
                 )
             finally:
-                # An unread pipe blocks ffmpeg forever, so it must never outlive this block.
+                # An unread pipe blocks ffmpeg forever, so it must never outlive this
+                # block. Process.wait() also only returns once every pipe reaches EOF,
+                # and a stdout we stopped reading never does, so always drain with
+                # communicate() instead of wait(). Unless ffmpeg finished on its own
+                # (frame limit, timeout, error or cancellation), kill it first.
+                if not reached_eof and ffmpeg_process.returncode is None:
+                    ffmpeg_process.kill()
                 try:
-                    await asyncio.wait_for(ffmpeg_process.wait(), timeout=10)
+                    _, ffmpeg_stderr = await asyncio.wait_for(
+                        ffmpeg_process.communicate(), timeout=10
+                    )
                 except asyncio.TimeoutError:
                     stopped_early = True
-                if ffmpeg_process.returncode is None:
                     ffmpeg_process.kill()
-                    await ffmpeg_process.wait()
-
-            if (
-                error_output == asyncio.subprocess.PIPE
-                and ffmpeg_process.stderr is not None
-            ):
-                try:
-                    ffmpeg_stderr = await ffmpeg_process.stderr.read()
-                except Exception:
-                    ffmpeg_stderr = None
+                    _, ffmpeg_stderr = await ffmpeg_process.communicate()
 
             _LOGGER.debug(
                 f"FFmpeg process finished with return code {ffmpeg_process.returncode}"
