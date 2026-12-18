@@ -38,6 +38,8 @@ CONF_CUSTOM_OPENAI_ENDPOINT = "custom_openai_endpoint"
 # Timeline
 CONF_RETENTION_TIME = "retention_time"
 KEY_FRAME_PATH = f"/media/{DOMAIN}/snapshots"
+# Analysed clips kept for playback (video_analyzer store_clip, create_event video_file)
+CLIP_PATH = f"/media/{DOMAIN}/clips"
 
 # Settings
 CONF_TIMELINE_LANGUAGE = "timeline_language"
@@ -80,6 +82,7 @@ DESCRIPTION_FIELD = "description_field"
 DESCPRIPTION_FIELD = DESCRIPTION_FIELD  # Deprecated: kept for backward compatibility
 INCLUDE_FILENAME = "include_filename"
 EXPOSE_IMAGES = "expose_images"
+STORE_CLIP = "store_clip"
 GENERATE_TITLE = "generate_title"
 SENSOR_ENTITY = "sensor_entity"
 

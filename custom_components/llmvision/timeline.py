@@ -5,6 +5,7 @@ import uuid
 import os, re
 import json
 import asyncio
+import weakref
 import unicodedata
 from .const import (
     DOMAIN,
@@ -12,6 +13,7 @@ from .const import (
     CONF_REQUEST_TIMEOUT,
     CONF_TIMELINE_LANGUAGE,
     KEY_FRAME_PATH,
+    CLIP_PATH,
 )
 from homeassistant.util import dt as dt_util
 from homeassistant.core import HomeAssistant
@@ -23,6 +25,40 @@ import logging
 _LOGGER = logging.getLogger(__name__)
 
 DB_VERSION = 4
+
+# The video column is added in place (not via a DB_VERSION bump) so existing
+# databases never re-enter the legacy migration chain. A Timeline is built per
+# request, and its init/migrate tasks race with the first query, so every query
+# path awaits _ensure_video_column() first. Databases already checked are
+# remembered for the life of the process.
+_VIDEO_COLUMN_READY: set[str] = set()
+# asyncio.Lock binds to the first loop that waits on it, so keep one per loop
+_VIDEO_COLUMN_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _video_column_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _VIDEO_COLUMN_LOCKS.get(loop)
+    if lock is None:
+        lock = _VIDEO_COLUMN_LOCKS[loop] = asyncio.Lock()
+    return lock
+
+EVENTS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS events (
+        uid TEXT PRIMARY KEY,
+        title TEXT,
+        start TEXT,
+        end TEXT,
+        description TEXT,
+        key_frame TEXT,
+        camera_name TEXT,
+        category TEXT,
+        label TEXT,
+        video TEXT
+    )
+"""
 
 
 def _load_lang_json(path: str) -> dict:
@@ -274,6 +310,7 @@ class Event:
         camera_name: str,
         category: str,
         label: str,
+        video: str = "",
     ):
         self.uid = uid
         self.title = title
@@ -284,9 +321,10 @@ class Event:
         self.camera_name = camera_name
         self.category = category
         self.label = label
+        self.video = video or ""
 
     def __repr__(self):
-        return f"Event(uid={self.uid}, title={self.title}, start={self.start}, end={self.end}, description={self.description}, key_frame={self.key_frame}, camera_name={self.camera_name}, category={self.category}, label={self.label})"
+        return f"Event(uid={self.uid}, title={self.title}, start={self.start}, end={self.end}, description={self.description}, key_frame={self.key_frame}, camera_name={self.camera_name}, category={self.category}, label={self.label}, video={self.video})"
 
     def __str__(self):
         return self.__repr__()
@@ -302,8 +340,9 @@ class Timeline:
         self.today_summary = ""
         self.retention_time = config_entry.data.get(CONF_RETENTION_TIME)
 
-        # Track key_frame paths whose DB rows are not yet committed
+        # Track key_frame and clip paths whose DB rows are not yet committed
         self._pending_key_frames: set[str] = set()
+        self._pending_clips: set[str] = set()
         self._cleanup_lock = asyncio.Lock()
         self._config_entry = config_entry
         self._migrating = True
@@ -311,8 +350,10 @@ class Timeline:
         # Path to the JSON file where events are stored
         self._db_path = os.path.join(self.hass.config.path("llmvision"), "events.db")
         self._media_path = KEY_FRAME_PATH
+        self._clip_path = CLIP_PATH
         os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
         os.makedirs(self._media_path, exist_ok=True)
+        os.makedirs(self._clip_path, exist_ok=True)
 
         self.hass.async_create_task(self._initialize_db())
         self.hass.async_create_task(self._migrate())
@@ -363,23 +404,39 @@ class Timeline:
             _LOGGER.debug(f"Failed to inspect DB schema: {e}")
             return False
 
+    async def _ensure_video_column(self) -> None:
+        """Make sure the events table exists and has the video column.
+
+        Safe to call from any query path and from concurrent Timeline instances.
+        """
+        if self._db_path in _VIDEO_COLUMN_READY:
+            return
+        async with _video_column_lock():
+            if self._db_path in _VIDEO_COLUMN_READY:
+                return
+            try:
+                async with aiosqlite.connect(self._db_path) as db:
+                    await db.execute(EVENTS_TABLE_SQL)
+                    async with db.execute("PRAGMA table_info(events)") as cursor:
+                        columns = {row[1] for row in await cursor.fetchall()}
+                    if "video" not in columns:
+                        try:
+                            await db.execute("ALTER TABLE events ADD COLUMN video TEXT")
+                            _LOGGER.info("Added video column to events.db")
+                        except aiosqlite.OperationalError as e:
+                            # Another process added it between the check and here
+                            if "duplicate column" not in str(e).lower():
+                                raise
+                    await db.commit()
+                _VIDEO_COLUMN_READY.add(self._db_path)
+            except aiosqlite.Error as e:
+                _LOGGER.error(f"Error adding video column to events.db: {e}")
+
     async def _initialize_db(self):
         """Initialize database"""
         try:
             async with aiosqlite.connect(self._db_path) as db:
-                await db.execute("""
-                    CREATE TABLE IF NOT EXISTS events (
-                        uid TEXT PRIMARY KEY,
-                        title TEXT,
-                        start TEXT,
-                        end TEXT,
-                        description TEXT,
-                        key_frame TEXT,
-                        camera_name TEXT,
-                        category TEXT,
-                        label TEXT
-                    )
-                """)
+                await db.execute(EVENTS_TABLE_SQL)
                 await db.execute("""
                     CREATE INDEX IF NOT EXISTS idx_start ON events (start)
                 """)
@@ -558,7 +615,8 @@ class Timeline:
                                     key_frame TEXT,
                                     camera_name TEXT,
                                     category TEXT,
-                                    label TEXT
+                                    label TEXT,
+                                    video TEXT
                                 )
                             """)
                             await db.execute("""
@@ -710,16 +768,36 @@ class Timeline:
             return None
         return str(real)
 
+    def _resolve_clip_path(self, video: str) -> str | None:
+        """Return the real path of a clip, or None if it lies outside the clips dir."""
+        if not video:
+            return None
+        base = Path(self._clip_path).resolve()
+        candidate = video
+        prefix = "/media/local/llmvision/clips"
+        if candidate.startswith(prefix):
+            candidate = candidate.replace(prefix, self._clip_path, 1)
+        real = Path(candidate).resolve()
+        if not real.is_relative_to(base) or real == base:
+            return None
+        return str(real)
+
+    def is_valid_clip(self, video: str) -> bool:
+        """True if the value resolves inside the clips directory."""
+        return self._resolve_clip_path(video) is not None
+
     async def load_events(self):
         """Loads events from the database into memory"""
+        await self._ensure_video_column()
         await self._purge_expired_events()
         self.events = []
+        self._events_loaded = False
         try:
             async with aiosqlite.connect(self._db_path) as db:
                 async with db.execute("""
                     SELECT
                         uid, title, start, end, description,
-                        category, key_frame, camera_name, label
+                        category, key_frame, camera_name, label, video
                     FROM events
                     """) as cursor:
                     rows = await cursor.fetchall()
@@ -749,8 +827,10 @@ class Timeline:
                             key_frame=row[6],
                             camera_name=row[7],
                             label=row[8],
+                            video=row[9],
                         )
                         self.events.append(event)
+            self._events_loaded = True
         except aiosqlite.Error as e:
             _LOGGER.error(f"Error loading events from database: {e}")
 
@@ -774,6 +854,7 @@ class Timeline:
                     "camera_name": event.camera_name,
                     "category": event.category,
                     "label": event.label,
+                    "video": event.video,
                 }
                 return event_dict
         return None
@@ -795,6 +876,7 @@ class Timeline:
         _LOGGER.debug(
             f"Fetching events with filters - cameras: {cameras}, categories: {categories}, labels: {labels}, start: {start}, end: {end}, include_no_activity: {include_no_activity}"
         )
+        await self._ensure_video_column()
         await self._purge_expired_events()
         events: list[dict] = []
 
@@ -824,12 +906,12 @@ class Timeline:
             async with db.execute("""
                 SELECT
                     uid, title, start, end, description,
-                    category, key_frame, camera_name, label
+                    category, key_frame, camera_name, label, video
                 FROM events
                 """) as cursor:
                 rows = await cursor.fetchall()
                 for row in rows:
-                    # row: uid, title, start, end, description, key_frame, camera_name, label
+                    # row: uid, title, start, end, description, category, key_frame, camera_name, label, video
                     try:
                         row_start = dt_util.parse_datetime(row[2]) if row[2] else None
                         row_end = dt_util.parse_datetime(row[3]) if row[3] else None
@@ -883,6 +965,7 @@ class Timeline:
                             "camera_name": row[7],
                             "category": row[5],
                             "label": row[8],
+                            "video": row[9] or "",
                         }
                     )
 
@@ -912,8 +995,9 @@ class Timeline:
         label: str = "",
         *,
         validate_key_frame: bool = True,
-    ) -> None:
-        """Adds a new event to calendar"""
+        video: str = "",
+    ) -> str | None:
+        """Adds a new event to calendar. Returns the new event's uid."""
         category = ""
 
         # Ensure dtstart and dtend are datetime objects
@@ -931,14 +1015,21 @@ class Timeline:
             )
             key_frame = ""
 
+        if video and not self.is_valid_clip(video):
+            _LOGGER.warning("video is outside clips dir (dropped): %s", video)
+            video = ""
+
         # Mark key_frame as pending so cleanup won't remove it before DB insert
         pending_name = (
             (os.path.basename(key_frame) or "").lower() if key_frame else None
         )
+        pending_clip = (os.path.basename(video) or "").lower() if video else None
 
         async with self._cleanup_lock:
             if pending_name:
                 self._pending_key_frames.add(pending_name)
+            if pending_clip:
+                self._pending_clips.add(pending_clip)
             try:
                 # No pre-load needed: the in-memory list is not read before the
                 # insert below, and _insert_event() reloads it afterwards. Skipping
@@ -972,23 +1063,29 @@ class Timeline:
                     camera_name=camera_name,
                     category=category,
                     label=label,
+                    video=video,
                 )
                 _LOGGER.info(f"Creating event: {event}")
-                await self._insert_event(event)
+                if not await self._insert_event(event):
+                    return None
+                return event.uid
             finally:
                 # Remove from pending once DB insert is done
                 if pending_name:
                     self._pending_key_frames.discard(pending_name)
+                if pending_clip:
+                    self._pending_clips.discard(pending_clip)
 
-    async def _insert_event(self, event: Event) -> None:
-        """Inserts a new event into the database"""
+    async def _insert_event(self, event: Event) -> bool:
+        """Inserts a new event into the database. Returns True on success."""
+        await self._ensure_video_column()
         try:
             async with aiosqlite.connect(self._db_path) as db:
                 _LOGGER.info(f"Inserting event into database: {event}")
                 await db.execute(
                     """
-                    INSERT INTO events (uid, title, start, end, description, key_frame, camera_name, category, label)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO events (uid, title, start, end, description, key_frame, camera_name, category, label, video)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                     (
                         event.uid,
@@ -1002,12 +1099,15 @@ class Timeline:
                         event.camera_name,
                         event.category,
                         event.label,
+                        event.video or None,
                     ),
                 )
                 await db.commit()
                 await self.load_events()
+                return True
         except aiosqlite.Error as e:
             _LOGGER.error(f"Error inserting event into database: {e}")
+            return False
 
     async def update_event(
         self,
@@ -1019,9 +1119,18 @@ class Timeline:
         key_frame: str,
         camera_name: str,
         label: str,
+        *,
+        video: str | None = None,
     ) -> None:
-        """Updates an existing event in the calendar."""
+        """Updates an existing event in the calendar.
+
+        ``video`` is only written when given, so callers that predate it (the
+        card, older API clients) do not blank a stored clip. Pass "" to clear it.
+        """
         await self.load_events()
+        if video and not self.is_valid_clip(video):
+            _LOGGER.warning("video is outside clips dir (ignored): %s", video)
+            video = None
 
         # Ensure dtstart and dtend are datetime objects
         if isinstance(start, str):
@@ -1035,10 +1144,12 @@ class Timeline:
         try:
             async with aiosqlite.connect(self._db_path) as db:
                 _LOGGER.info(f"Updating event with UID {uid}")
+                video_sql = ", video = ?" if video is not None else ""
+                video_args = (video or None,) if video is not None else ()
                 await db.execute(
-                    """
+                    f"""
                     UPDATE events
-                    SET title = ?, start = ?, end = ?, description = ?, key_frame = ?, camera_name = ?, category = ?, label = ?
+                    SET title = ?, start = ?, end = ?, description = ?, key_frame = ?, camera_name = ?, category = ?, label = ?{video_sql}
                     WHERE uid = ?
                 """,
                     (
@@ -1050,6 +1161,7 @@ class Timeline:
                         camera_name,
                         await self._get_category_from_label(label),
                         label,
+                        *video_args,
                         uid,
                     ),
                 )
@@ -1077,6 +1189,7 @@ class Timeline:
             return True
 
         await self._delete_image(uid)
+        await self._delete_clip(uid)
         return await _delete_event_from_db(uid)
 
     async def _delete_image(self, uid: str) -> None:
@@ -1104,6 +1217,35 @@ class Timeline:
         try:
             await self.hass.async_add_executor_job(os.remove, path)
             _LOGGER.info("Deleted image: %s", path)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            _LOGGER.warning("Failed to remove %s: %s", path, e)
+
+    async def _delete_clip(self, uid: str) -> None:
+        """Best-effort deletion of an event's stored clip"""
+        await self._ensure_video_column()
+        try:
+            async with aiosqlite.connect(self._db_path) as db:
+                async with db.execute(
+                    "SELECT video FROM events WHERE uid = ?", (uid,)
+                ) as cursor:
+                    row = await cursor.fetchone()
+        except aiosqlite.Error as e:
+            _LOGGER.error("Error reading video for %s: %s", uid, e)
+            return
+
+        if not row or not row[0]:
+            return
+
+        path = self._resolve_clip_path(row[0])
+        if path is None:
+            _LOGGER.warning("video is outside clips dir (not deleted): %s", row[0])
+            return
+
+        try:
+            await self.hass.async_add_executor_job(os.remove, path)
+            _LOGGER.info("Deleted clip: %s", path)
         except FileNotFoundError:
             pass
         except OSError as e:
@@ -1137,51 +1279,79 @@ class Timeline:
                 (os.path.basename(n) or "").lower()
                 for n in await self.get_linked_images()
             }
-
-            # List files in snapshots dir (in executor, non-blocking)
-            try:
-                files = await self.hass.async_add_executor_job(
-                    os.listdir, self._media_path
-                )
-            except FileNotFoundError:
+            if not getattr(self, "_events_loaded", False):
+                # Without the event list every file looks orphaned
+                _LOGGER.warning("[CLEANUP] Skipped: events could not be loaded")
                 return
+            linked_clips = {
+                (os.path.basename(e.video) or "").lower()
+                for e in self.events
+                if getattr(e, "video", None)
+            }
+            await self._sweep_unlinked(
+                self._media_path,
+                linked_frames,
+                self._pending_key_frames,
+                GRACE_SECONDS,
+                "snapshot",
+            )
+            await self._sweep_unlinked(
+                self._clip_path,
+                linked_clips,
+                self._pending_clips,
+                GRACE_SECONDS,
+                "clip",
+            )
 
-            now_ts = datetime.datetime.now().timestamp()
-            removed = 0
+    async def _sweep_unlinked(
+        self,
+        directory: str,
+        linked: set[str],
+        pending: set[str],
+        grace_seconds: int,
+        kind: str,
+    ) -> None:
+        """Remove files in directory that no event references (outside grace)."""
+        # List files (in executor, non-blocking)
+        try:
+            files = await self.hass.async_add_executor_job(os.listdir, directory)
+        except FileNotFoundError:
+            return
 
-            for file in files:
-                file_path = os.path.join(self._media_path, file)
-                is_file = await self.hass.async_add_executor_job(
-                    os.path.isfile, file_path
+        now_ts = datetime.datetime.now().timestamp()
+        removed = 0
+
+        for file in files:
+            file_path = os.path.join(directory, file)
+            is_file = await self.hass.async_add_executor_job(os.path.isfile, file_path)
+            if not is_file:
+                continue
+
+            base = (file or "").lower()
+
+            # Protect if linked to an event or pending
+            if base in linked or base in pending:
+                continue
+
+            # Protect new files (grace window)
+            try:
+                mtime = await self.hass.async_add_executor_job(
+                    os.path.getmtime, file_path
                 )
-                if not is_file:
+                if (now_ts - mtime) < grace_seconds:
                     continue
+            except OSError:
+                continue
 
-                base = (file or "").lower()
+            _LOGGER.info(f"[CLEANUP] Removing unlinked {kind}: {file}")
+            try:
+                await self.hass.async_add_executor_job(os.remove, file_path)
+                removed += 1
+            except OSError as e:
+                _LOGGER.warning(f"[CLEANUP] Failed to remove {file_path}: {e}")
 
-                # Protect if linked to an event or pending
-                if base in linked_frames or base in self._pending_key_frames:
-                    continue
-
-                # Protect new files (grace window)
-                try:
-                    mtime = await self.hass.async_add_executor_job(
-                        os.path.getmtime, file_path
-                    )
-                    if (now_ts - mtime) < GRACE_SECONDS:
-                        continue
-                except OSError:
-                    continue
-
-                _LOGGER.info(f"[CLEANUP] Removing unlinked snapshot: {file}")
-                try:
-                    await self.hass.async_add_executor_job(os.remove, file_path)
-                    removed += 1
-                except OSError as e:
-                    _LOGGER.warning(f"[CLEANUP] Failed to remove {file_path}: {e}")
-
-            if removed:
-                _LOGGER.debug(f"[CLEANUP] Removed {removed} orphaned snapshot(s)")
+        if removed:
+            _LOGGER.debug(f"[CLEANUP] Removed {removed} orphaned {kind}(s)")
 
     def normalize_key_frame(self, key_frame: str) -> str:
         """Returns snapshot path, or "" if the value is not inside the snapshots dir. Helper for api."""

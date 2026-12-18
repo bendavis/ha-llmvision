@@ -22,7 +22,7 @@ import numpy as np
 from homeassistant.helpers.network import get_url
 from homeassistant.exceptions import ServiceValidationError
 
-from .const import DOMAIN, KEY_FRAME_PATH
+from .const import DOMAIN, KEY_FRAME_PATH, CLIP_PATH
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -36,6 +36,8 @@ class MediaProcessor:
         self.filenames = []
         self.snapshots_path = KEY_FRAME_PATH
         self.key_frame = ""
+        # Path of the stored clip (store_clip / save_clip), "" if none
+        self.video = ""
 
     async def _encode_image(self, img):
         """Encode image as base64"""
@@ -91,6 +93,107 @@ class MediaProcessor:
                     await self.hass.loop.run_in_executor(None, image.load)
                     image_data = await self._encode_image(image)
             await self._save_clip(image_data=image_data, image_path=filename)
+
+    async def _store_clip(self, source_path: str) -> str:
+        """Keep a playable copy of a clip under CLIP_PATH. Best effort.
+
+        Remuxes to MP4 with the index up front (+faststart) so players can start
+        before the whole file arrives. Camera audio MP4 cannot carry (G.711) is
+        re-encoded to AAC; anything else unusable is transcoded to H.264.
+        Returns the stored path, or "" if the clip could not be kept. Never
+        raises: a failed copy must not fail the analysis.
+        """
+        dest = os.path.join(CLIP_PATH, f"{str(uuid.uuid4())[:8]}.mp4")
+        tmp = dest + ".part"
+        try:
+            await self.hass.loop.run_in_executor(
+                None, partial(os.makedirs, CLIP_PATH, exist_ok=True)
+            )
+            common = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                      "-i", source_path, "-map", "0:v:0", "-map", "0:a:0?"]
+            attempts = [
+                (["-c", "copy"], 120),
+                (["-c:v", "copy", "-c:a", "aac", "-b:a", "96k"], 300),
+                (["-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                  "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k"], 600),
+            ]
+            for args, timeout in attempts:
+                proc = await asyncio.create_subprocess_exec(
+                    *common, *args, "-movflags", "+faststart", "-f", "mp4", tmp,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    _, err = await asyncio.wait_for(proc.communicate(), timeout)
+                except asyncio.TimeoutError:
+                    err = b"timed out"
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                size = await self.hass.loop.run_in_executor(None, _file_size, tmp)
+                if proc.returncode == 0 and size > 0:
+                    await self.hass.loop.run_in_executor(None, os.replace, tmp, dest)
+                    _LOGGER.debug("Stored clip %s (%s bytes)", dest, size)
+                    return dest
+                _LOGGER.debug(
+                    "Storing clip with %s failed: %s",
+                    args[:2],
+                    (err or b"").decode(errors="ignore")[-300:],
+                )
+            _LOGGER.warning("Could not store clip; the event will have no video")
+        except Exception as e:  # noqa: BLE001 - best effort by design
+            _LOGGER.warning("Could not store clip (%s)", type(e).__name__)
+        await self.hass.loop.run_in_executor(None, _remove_quietly, tmp)
+        return ""
+
+    async def _resolve_video_path(self, video_path: str, base_url: str) -> str:
+        """Turn a media-source id or local /api path into a fetchable URL or file path."""
+        video_path = (video_path or "").strip()
+        if is_media_source_id(video_path):
+            _LOGGER.debug("Resolving media source")
+            video_path = async_process_play_media_url(self.hass, video_path)
+        if video_path.startswith("/api"):
+            if "authSig" not in video_path:
+                # Add authorization signature with 5 minute expiration
+                _LOGGER.debug("Signing local media path")
+                video_path = async_sign_path(
+                    self.hass, video_path, timedelta(minutes=5)
+                )
+            else:
+                _LOGGER.debug("Local media path is already signed")
+            video_path = base_url + video_path
+        return video_path
+
+    async def save_clip(self, video_path: str) -> str:
+        """Fetch a clip (URL, media source, /api path or local file) and store it.
+
+        Used by create_event for events that skip analysis. Returns the stored
+        path or "" on failure; sets self.video.
+        """
+        temp_file_path = None
+        try:
+            source = await self._resolve_video_path(video_path, get_url(self.hass))
+            if source.startswith(("http://", "https://")):
+                suffix = os.path.splitext(urlparse(source).path)[1] or ".mp4"
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                    temp_file_path = tmp.name
+                await self._fetch(source, target_file=temp_file_path)
+                source = temp_file_path
+            elif not await self.hass.loop.run_in_executor(None, os.path.isfile, source):
+                _LOGGER.warning("Clip file not found, event will have no video")
+                return ""
+            self.video = await self._store_clip(source)
+            return self.video
+        except Exception as e:  # noqa: BLE001 - best effort by design
+            # Messages may contain signed URLs, so only the type is logged
+            _LOGGER.warning("Could not fetch clip (%s)", type(e).__name__)
+            return ""
+        finally:
+            if temp_file_path:
+                await self.hass.loop.run_in_executor(
+                    None, _remove_quietly, temp_file_path
+                )
 
     def _similarity_score(self, previous_frame, current_frame_gray):
         """
@@ -620,6 +723,7 @@ class MediaProcessor:
         target_width=640,
         include_filename=False,
         expose_images=False,
+        store_clip=False,
     ):
         temp_file_path = None
         try:
@@ -627,24 +731,8 @@ class MediaProcessor:
             video_filename = os.path.splitext(
                 os.path.basename(urlparse(video_path).path)
             )[0]
-            # Resolve media source (media-source://...)
-            if is_media_source_id(video_path):
-                _LOGGER.debug("Resolving media source")
-                video_path = async_process_play_media_url(self.hass, video_path)
-
-            # Sign local API URLs unless already signed
-            if video_path.startswith("/api"):
-                if "authSig" not in video_path:
-                    # Add authorization signature with 5 minute expiration
-                    _LOGGER.debug("Signing local media path")
-                    video_path = async_sign_path(
-                        self.hass, video_path, timedelta(minutes=5)
-                    )
-                else:
-                    # Already signed, just use it
-                    _LOGGER.debug("Local media path is already signed")
-
-                video_path = base_url + video_path
+            # Resolve media source (media-source://...) and sign local /api paths
+            video_path = await self._resolve_video_path(video_path, base_url)
 
             ffmpeg_tail = [
                 "-vf",  # video filter
@@ -911,6 +999,10 @@ class MediaProcessor:
                     image_data=resized_base64[key_idx],
                     uid=str(uuid.uuid4())[:8],
                 )
+
+            if store_clip:
+                # _store_clip never raises, so the analysis is unaffected
+                self.video = await self._store_clip(temp_file_path or video_path)
         except Exception as e:
             # Exception messages and FFmpeg output may contain signed URLs.
             raise ServiceValidationError(
@@ -935,6 +1027,7 @@ class MediaProcessor:
         target_width,
         include_filename,
         expose_images,
+        store_clip=False,
     ):
         """Wrapper for client.add_frame for videos"""
 
@@ -947,7 +1040,7 @@ class MediaProcessor:
 
         _LOGGER.debug("Processing %s videos", len(video_paths))
 
-        def process_video(video_path):
+        def process_video(index, video_path):
             return self.add_video(
                 video_path=video_path,
                 base_url=base_url,
@@ -955,10 +1048,12 @@ class MediaProcessor:
                 target_width=target_width,
                 include_filename=include_filename,
                 expose_images=expose_images,
+                # Keep only the first clip so the event links exactly one
+                store_clip=store_clip and index == 0,
             )
 
         # Process videos in parallel
-        await asyncio.gather(*map(process_video, video_paths))
+        await asyncio.gather(*(process_video(i, p) for i, p in enumerate(video_paths)))
 
         return self.client
 
@@ -994,3 +1089,19 @@ class MediaProcessor:
             expose_images=expose_images,
         )
         return self.client
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        _LOGGER.warning("Could not remove %s: %s", path, e)

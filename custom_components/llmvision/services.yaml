@@ -246,6 +246,23 @@ video_analyzer:
       default: false
       selector:
         boolean:
+    camera_entity:
+      name: Camera Entity
+      required: false
+      description: Camera that recorded the clip, stored with the timeline event. Without it the camera is guessed from the file name, which for Frigate clips is just "clip".
+      example: 'camera.front_door'
+      selector:
+        entity:
+          domain: camera
+          multiple: false
+    store_clip:
+      name: Store Clip
+      description: Keep the analyzed video with the timeline event so it can be played back later. Saved as a fast-start MP4 in /media/llmvision/clips and deleted with the event. Requires Store in Timeline. The path is included in the response as video.
+      required: false
+      example: false
+      default: false
+      selector:
+        boolean:
     response_format:
       name: Response Format
       description: Format of the response - text for natural language or json for structured data
@@ -597,6 +614,14 @@ create_event:
       required: false
       description: Image of the event. Must be stored in "/media/llmvision/snapshots/"
       example: '/media/llmvision/snapshots/example.jpg'
+      selector:
+        text:
+          multiline: false
+    video_file:
+      name: Video File
+      required: false
+      description: Clip to keep with the event, as a URL, media source or local file. It is downloaded and stored in /media/llmvision/clips. The event is still created if the clip cannot be fetched.
+      example: 'http://frigate:5000/api/events/1700000000.123456-abcdef/clip.mp4'
       selector:
         text:
           multiline: false

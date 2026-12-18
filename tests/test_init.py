@@ -470,6 +470,46 @@ class TestCreateEventAndUpdateSensor:
         assert kwargs["title"] == "Motion detected"
 
     @pytest.mark.anyio
+    async def test_create_event_camera_entity_and_video(self):
+        """An explicit camera beats the clip filename; the clip is passed through."""
+        hass = _make_hass()
+        settings = Mock()
+        settings.data = {"provider": "Settings"}
+        hass.config_entries.async_entries.return_value = [settings]
+
+        timeline = Mock()
+        timeline.create_event = AsyncMock(return_value="uid-9")
+        call = _DummyCall(
+            store_in_timeline=True,
+            video_paths=["http://frigate:5000/api/events/abc/clip.mp4"],
+        )
+        call.camera_entity = "camera.doorbell"
+
+        with patch("custom_components.llmvision.Timeline", return_value=timeline):
+            uid = await _create_event(
+                hass, call, datetime.datetime.now(), {"response_text": "x"}, "",
+                video="/media/llmvision/clips/abcd1234.mp4",
+            )
+
+        assert uid == "uid-9"
+        kwargs = timeline.create_event.await_args.kwargs
+        assert kwargs["camera_name"] == "camera.doorbell"
+        assert kwargs["video"] == "/media/llmvision/clips/abcd1234.mp4"
+
+    @pytest.mark.anyio
+    async def test_create_event_without_camera_entity_uses_filename(self):
+        hass = _make_hass()
+        settings = Mock()
+        settings.data = {"provider": "Settings"}
+        hass.config_entries.async_entries.return_value = [settings]
+        timeline = Mock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
+        call = _DummyCall(store_in_timeline=True, video_paths=["/media/front_door.mp4"])
+        with patch("custom_components.llmvision.Timeline", return_value=timeline):
+            await _create_event(hass, call, datetime.datetime.now(), {"response_text": "x"}, "")
+        assert timeline.create_event.await_args.kwargs["camera_name"] == "front_door"
+
+    @pytest.mark.anyio
     async def test_update_sensor_boolean_and_number_and_text(self):
         hass = _make_hass()
         hass.states.get.return_value = SimpleNamespace(
@@ -693,6 +733,50 @@ class TestSetupServices:
         timeline.create_event.assert_awaited_once()
         timeline.get_events_json.assert_awaited_once()
         assert result == {"events": [{"id": 1}]}
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("stored", ["/media/llmvision/clips/abcd1234.mp4", ""])
+    async def test_create_event_service_stores_clip_best_effort(self, stored):
+        """video_file is kept when possible; the event is created either way."""
+        hass = _make_hass()
+        assert setup(hass, {}) is True
+        handlers = self._registered_handlers(hass)
+        settings = Mock()
+        settings.data = {"provider": "Settings"}
+        hass.config_entries.async_entries.return_value = [settings]
+        timeline = Mock()
+        timeline.create_event = AsyncMock(return_value="uid-7")
+        processor = Mock()
+        processor.save_clip = AsyncMock(return_value=stored)
+
+        data = _base_service_data(video_file="http://frigate/api/review/r1/clip.mp4")
+        with (
+            patch("custom_components.llmvision.Timeline", return_value=timeline),
+            patch("custom_components.llmvision.MediaProcessor", return_value=processor),
+        ):
+            result = await handlers["create_event"](_build_data_call(data))
+
+        processor.save_clip.assert_awaited_once_with("http://frigate/api/review/r1/clip.mp4")
+        assert timeline.create_event.await_args.kwargs["video"] == stored
+        assert result == {"event_uid": "uid-7", "video": stored}
+
+    @pytest.mark.anyio
+    async def test_create_event_service_without_video_skips_clip(self):
+        hass = _make_hass()
+        assert setup(hass, {}) is True
+        handlers = self._registered_handlers(hass)
+        settings = Mock()
+        settings.data = {"provider": "Settings"}
+        hass.config_entries.async_entries.return_value = [settings]
+        timeline = Mock()
+        timeline.create_event = AsyncMock(return_value="uid-8")
+        with (
+            patch("custom_components.llmvision.Timeline", return_value=timeline),
+            patch("custom_components.llmvision.MediaProcessor") as processor_cls,
+        ):
+            result = await handlers["create_event"](_build_data_call(_base_service_data()))
+        processor_cls.assert_not_called()
+        assert result == {"event_uid": "uid-8", "video": ""}
 
     @pytest.mark.anyio
     async def test_create_event_and_get_events_missing_settings_raise(self):

@@ -57,6 +57,7 @@ from .const import (
     MAX_FRAMES,
     INCLUDE_FILENAME,
     EXPOSE_IMAGES,
+    STORE_CLIP,
     GENERATE_TITLE,
     SENSOR_ENTITY,
     DATA_EXTRACTION_PROMPT,
@@ -477,6 +478,7 @@ class ServiceCallData:
         self.max_tokens: int = int(data_call.data.get(MAXTOKENS, 3000))
         self.include_filename: bool = data_call.data.get(INCLUDE_FILENAME, False)
         self.expose_images: bool = data_call.data.get(EXPOSE_IMAGES, False)
+        self.store_clip: bool = data_call.data.get(STORE_CLIP, False)
         self.generate_title: bool = data_call.data.get(GENERATE_TITLE, False)
         self.sensor_entity: str = data_call.data.get(SENSOR_ENTITY, "")
         self.response_format: str = data_call.data.get(RESPONSE_FORMAT, "text")
@@ -554,7 +556,9 @@ async def _create_event(
     start: datetime,
     response: dict,
     key_frame: str,
-) -> None:
+    video: str = "",
+) -> str | None:
+    """Write the analysis to the timeline if requested. Returns the event uid."""
     if call.get("store_in_timeline"):
         # Find timeline config
         config_entry = None
@@ -573,7 +577,11 @@ async def _create_event(
 
         image_entities = call.get("image_entities") or []
         video_paths = call.get("video_paths") or []
-        if len(image_entities) > 0:
+        if call.get("camera_entity"):
+            # Explicit camera wins: clip URLs (e.g. Frigate's .../clip.mp4) say
+            # nothing about which camera recorded them
+            camera_name = call.get("camera_entity")
+        elif len(image_entities) > 0:
             camera_name = image_entities[0]
         elif len(video_paths) > 0:
             camera_name = os.path.basename(urlparse(video_paths[0]).path).replace(
@@ -598,7 +606,7 @@ async def _create_event(
             if description_field_value is not None:
                 description = str(description_field_value)
 
-        await timeline.create_event(
+        uid = await timeline.create_event(
             start=start,
             end=dt_util.now() + timedelta(minutes=1),
             title=title,
@@ -606,8 +614,11 @@ async def _create_event(
             key_frame=key_frame,
             camera_name=camera_name,
             label="",
+            video=video,
         )
         async_dispatcher_send(hass, SIGNAL_TIMELINE_UPDATED)
+        return uid
+    return None
 
 
 async def _update_sensor(hass, sensor_entity: str, value: str | int, type: str) -> None:
@@ -706,13 +717,15 @@ def setup(hass, config):
             _LOGGER.info(f"Key frame: {processor.key_frame}")
             response["key_frame"] = processor.key_frame
 
-        await _create_event(
+        event_uid = await _create_event(
             hass=hass,
             call=call,  # type: ignore
             start=start,
             response=response,
             key_frame=processor.key_frame,
         )
+        if event_uid:
+            response["event_uid"] = event_uid
         return response
 
     async def video_analyzer(data_call):
@@ -735,6 +748,8 @@ def setup(hass, config):
             target_width=call.target_width,
             include_filename=call.include_filename,
             expose_images=call.expose_images,
+            # Only keep a clip when an event will reference it
+            store_clip=bool(call.store_clip and call.store_in_timeline),
         )
         call.memory = Memory(hass)
         await call.memory._update_memory()
@@ -743,14 +758,19 @@ def setup(hass, config):
         # Add processor.key_frame to response if it exists
         if processor.key_frame:
             response["key_frame"] = processor.key_frame
+        if processor.video:
+            response["video"] = processor.video
 
-        await _create_event(
+        event_uid = await _create_event(
             hass=hass,
             call=call,  # type: ignore
             start=start,
             response=response,
             key_frame=processor.key_frame,
+            video=processor.video,
         )
+        if event_uid:
+            response["event_uid"] = event_uid
         return response
 
     async def stream_analyzer(data_call):
@@ -785,13 +805,15 @@ def setup(hass, config):
         if processor.key_frame:
             response["key_frame"] = processor.key_frame
 
-        await _create_event(
+        event_uid = await _create_event(
             hass=hass,
             call=call,  # type: ignore
             start=start,
             response=response,
             key_frame=processor.key_frame,
         )
+        if event_uid:
+            response["event_uid"] = event_uid
         return response
 
     async def data_analyzer(data_call):
@@ -877,7 +899,7 @@ def setup(hass, config):
         await _update_sensor(hass, sensor_entity, response["response_text"], type)
         return response
 
-    async def create_event(data_call) -> None:
+    async def create_event(data_call) -> dict:
         """Handle the service call to create an event"""
         start = dt_util.now()
         call = ServiceCallData(data_call).get_service_call_data()
@@ -897,7 +919,12 @@ def setup(hass, config):
 
         timeline: Timeline = Timeline(hass, config_entry)
 
-        await timeline.create_event(
+        video = ""
+        if call.video_paths:
+            # Best effort: the event is still created if the clip can't be kept
+            video = await MediaProcessor(hass, None).save_clip(call.video_paths[0])
+
+        uid = await timeline.create_event(
             start=call.start_time,
             end=call.end_time,
             title=call.title,
@@ -905,8 +932,10 @@ def setup(hass, config):
             key_frame=call.image_path,
             camera_name=call.camera_entity,
             label=call.label.lower(),
+            video=video,
         )
         async_dispatcher_send(hass, SIGNAL_TIMELINE_UPDATED)
+        return {"event_uid": uid, "video": video}
 
     async def get_events(data_call) -> dict | None:
         """Handle the service call to get events"""
@@ -963,6 +992,7 @@ def setup(hass, config):
         DOMAIN,
         "create_event",
         create_event,
+        supports_response=SupportsResponse.OPTIONAL,
     )
     hass.services.register(
         DOMAIN,

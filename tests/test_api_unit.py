@@ -175,7 +175,7 @@ class TestTimelineEventCreateView:
             },
         )
         timeline = Mock()
-        timeline.create_event = AsyncMock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
         now = datetime(2024, 1, 15, 12, 0, tzinfo=timezone.utc)
 
         with patch(
@@ -187,7 +187,7 @@ class TestTimelineEventCreateView:
             response = await TimelineEventCreateView().post(request)
 
         assert response.status == 200
-        assert _response_payload(response) == {"status": "created"}
+        assert _response_payload(response) == {"status": "created", "event_uid": "uid-1"}
         timeline.create_event.assert_awaited_once_with(
             start=now,
             end=now + timedelta(minutes=1),
@@ -196,6 +196,7 @@ class TestTimelineEventCreateView:
             key_frame="snapshot.jpg",
             camera_name="camera.front_door",
             label="person",
+            video="",
         )
 
     @pytest.mark.asyncio
@@ -210,7 +211,7 @@ class TestTimelineEventCreateView:
             },
         )
         timeline = Mock()
-        timeline.create_event = AsyncMock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
 
         with patch(
             "custom_components.llmvision.api.async_get_settings_entry",
@@ -233,7 +234,7 @@ class TestTimelineEventCreateView:
             },
         )
         timeline = Mock()
-        timeline.create_event = AsyncMock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
 
         with patch(
             "custom_components.llmvision.api.async_get_settings_entry",
@@ -260,7 +261,7 @@ class TestTimelineEventCreateView:
             },
         )
         timeline = Mock()
-        timeline.create_event = AsyncMock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
 
         with patch(
             "custom_components.llmvision.api.async_get_settings_entry",
@@ -624,7 +625,7 @@ class TestCreateViewKeyFrameValidation:
         request = _make_request(mock_hass, json_body={"key_frame": key_frame})
         timeline = Mock()
         timeline.is_valid_key_frame = Mock(return_value=False)
-        timeline.create_event = AsyncMock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
 
         with patch(
             "custom_components.llmvision.api.async_get_settings_entry",
@@ -645,7 +646,7 @@ class TestCreateViewKeyFrameValidation:
         request = _make_request(mock_hass, json_body={"key_frame": key_frame})
         timeline = Mock()
         timeline.is_valid_key_frame = Mock(return_value=True)
-        timeline.create_event = AsyncMock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
 
         with patch(
             "custom_components.llmvision.api.async_get_settings_entry",
@@ -662,7 +663,7 @@ class TestCreateViewKeyFrameValidation:
         request = _make_request(mock_hass, json_body={})
         timeline = Mock()
         timeline.is_valid_key_frame = Mock(return_value=False)
-        timeline.create_event = AsyncMock()
+        timeline.create_event = AsyncMock(return_value="uid-1")
 
         with patch(
             "custom_components.llmvision.api.async_get_settings_entry",

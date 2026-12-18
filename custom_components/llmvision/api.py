@@ -136,6 +136,8 @@ class TimelineEventCreateView(HomeAssistantView):
         description = data.get("description") or ""
         camera_name = data.get("camera_name") or data.get("camera_entity") or ""
         label = data.get("label") or ""
+        # Path of a clip already stored under /media/llmvision/clips
+        video = data.get("video") or ""
 
         # Times: accept ISO strings or timestamps; default to now..now+1min
         def _parse_time(val):
@@ -169,7 +171,7 @@ class TimelineEventCreateView(HomeAssistantView):
             )
         key_frame = raw_key_frame
         try:
-            await timeline.create_event(
+            uid = await timeline.create_event(
                 start=start,
                 end=end,
                 title=title,
@@ -177,13 +179,14 @@ class TimelineEventCreateView(HomeAssistantView):
                 key_frame=key_frame,
                 camera_name=camera_name,
                 label=label.lower(),
+                video=video,
             )
         except Exception as e:
             _LOGGER.error(f"Error creating timeline event: {e}")
             return self.json_message("Error creating event", status_code=500)
 
         async_dispatcher_send(hass, SIGNAL_TIMELINE_UPDATED)
-        payload = {"status": "created"}
+        payload = {"status": "created", "event_uid": uid}
 
         return self.json(payload)
 
@@ -308,6 +311,8 @@ class TimelineEventView(HomeAssistantView):
                 key_frame=fields["key_frame"],
                 camera_name=fields["camera_name"],
                 label=fields["label"].lower(),
+                # Only touch the clip when the client sends one
+                video=data.get("video") if "video" in data else None,
             )
         except Exception as e:
             _LOGGER.error(f"Error updating event {event_id}: {e}")
