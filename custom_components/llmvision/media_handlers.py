@@ -649,8 +649,11 @@ class MediaProcessor:
             ffmpeg_tail = [
                 "-vf",  # video filter
                 "select=eq(pict_type\\,I)",  # select only I-frames
-                "-vsync",
-                "0",  # disable v-sync to avoid frame duplication
+                # -fps_mode replaces the deprecated -vsync, which FFmpeg 9.1
+                # rejects (exit code 8); vfr drops duplicate timestamps instead
+                # of passing them through (#774).
+                "-fps_mode",
+                "vfr",
                 "-q:v",  # quality level for JPEG (lower is better)
                 "5",  # 5 medium quality
                 "-f",
